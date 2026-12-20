@@ -195,6 +195,62 @@ export function mandatesRouter(db: Storage, tokens: TokenMetadataService): Route
     res.json(body);
   });
 
+  /**
+   * `POST /mandates/batch`: look up up to 50 mandates in one request.
+   *
+   * The body is `{ "ids": ["1", "2"] }`. The answer maps each found id to
+   * its mandate object and each missing id to a per-id error, so one unknown
+   * id never fails the whole batch. More than 50 ids is a `400 too_many_ids`.
+   */
+  r.post("/mandates/batch", async (req, res) => {
+    const rawIds = (req.body as { ids?: unknown } | undefined)?.ids;
+    if (Array.isArray(rawIds) && rawIds.length > MAX_BATCH_IDS) {
+      sendApiError(
+        res,
+        req,
+        400,
+        "too_many_ids",
+        "The `ids` field accepts at most 50 mandate ids.",
+      );
+      return;
+    }
+    const parsed = z
+      .object({ ids: z.array(batchIdSchema) })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      const details = parsed.error.issues.map((issue) => ({
+        path: "ids",
+        message: issue.message,
+      }));
+      sendApiError(res, req, 400, "invalid_ids", undefined, details);
+      return;
+    }
+    const ids = [...new Set(parsed.data.ids)];
+    const rows = await getMandatesByIds(db, ids);
+    const planTokens = await planTokensByIds(db, rows.map((row) => row.plan_id));
+    const enriched = await Promise.all(
+      rows.map(async (row) => ({
+        ...row,
+        ...(await tokenFields(tokens, planTokens.get(row.plan_id))),
+      })),
+    );
+    const found = new Map(enriched.map((row) => [row.id, row]));
+    const body: BatchMandatesResponse = { mandates: {}, errors: {} };
+    for (const id of ids) {
+      const key = String(id);
+      const mandate = found.get(id);
+      if (mandate) {
+        body.mandates[key] = mandate;
+      } else {
+        body.errors[key] = {
+          code: "mandate_not_found",
+          message: "No mandate exists with that id.",
+        };
+      }
+    }
+    res.json(body);
+  });
+
   r.get("/mandates/:id", queryOnly(), async (req, res) => {
     const id = validate(req, res, "id", idSchema, req.params.id);
     if (!id.ok) return;
